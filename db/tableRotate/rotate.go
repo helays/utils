@@ -3,7 +3,6 @@ package tableRotate
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -225,6 +224,11 @@ func (r *TableRotate) autoRetry(f func() error) error {
 	return fmt.Errorf("自动重试%d次后，还是失败 %v", r.Retry, err)
 }
 
+// retentionPeriodUnits 保留时长单位白名单（unit 会直接拼进 SQL，必须先校验）。
+var retentionPeriodUnits = map[string]struct{}{
+	"SECOND": {}, "MINUTE": {}, "HOUR": {}, "DAY": {}, "MONTH": {}, "YEAR": {},
+}
+
 // 回收表数据
 func (r *TableRotate) runRotateTableData() {
 	if r.DataRetentionPeriod <= 0 {
@@ -232,18 +236,22 @@ func (r *TableRotate) runRotateTableData() {
 	}
 	var queryVal clause.Expr
 	unit := strings.ToUpper(r.DataRetentionPeriodUnit)
-	retentionPeriod := strconv.Itoa(r.DataRetentionPeriod)
+	if _, ok := retentionPeriodUnits[unit]; !ok {
+		ulogs.Error("自动轮转表，保留单位非法", r.tableName, r.DataRetentionPeriodUnit)
+		return
+	}
+	retentionPeriod := r.DataRetentionPeriod // 用 int，不再 strconv.Itoa
 	switch r.tx.Dialector.Name() {
 	case config.DbTypeMysql:
 		queryVal = clause.Expr{
-			SQL:                "NOW() - INTERVAL '? ?'",
-			Vars:               []any{clause.Column{Name: retentionPeriod, Raw: true}, clause.Column{Name: unit, Raw: true}},
+			SQL:                "NOW() - INTERVAL ? " + unit,
+			Vars:               []any{retentionPeriod},
 			WithoutParentheses: false,
 		}
 	case config.DbTypePostgres:
 		queryVal = clause.Expr{
-			SQL:                "NOW() - INTERVAL '? ?'",
-			Vars:               []any{clause.Column{Name: retentionPeriod, Raw: true}, clause.Column{Name: unit, Raw: true}},
+			SQL:                "NOW() - (? * INTERVAL '1 " + unit + "')",
+			Vars:               []any{retentionPeriod},
 			WithoutParentheses: false,
 		}
 	}
