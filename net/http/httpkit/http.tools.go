@@ -6,6 +6,8 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"helay.net/go/utils/v3/tools"
 )
@@ -66,12 +68,105 @@ func RespCloneHeader(w http.ResponseWriter, header http.Header) {
 	}
 }
 
-// SetDisposition 文件下载时候，设置中文文件名
+// SetDisposition 文件下载时设置 Content-Disposition（附件），文件名按 RFC5987 双写并做安全清洗。
 func SetDisposition(w http.ResponseWriter, filename string) {
-	encodedFileName := url.QueryEscape(filename)
-	// 设置Content-Disposition头部，使用RFC5987兼容的方式指定文件名
-	contentDisposition := fmt.Sprintf("attachment; filename=\"%s\"; filename*=UTF-8''%s", encodedFileName, encodedFileName)
-	w.Header().Set("Content-Disposition", contentDisposition)
+	SetDispositionKind(w, "attachment", filename)
+}
+
+// SetDispositionKind 设置 Content-Disposition；kind 仅接受 inline/attachment（其它按 attachment），
+// filename 先经 SanitizeFileName，按 filename="..." + filename*=UTF-8”... 双写（RFC5987）。
+func SetDispositionKind(w http.ResponseWriter, kind, filename string) {
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	if kind != "inline" {
+		kind = "attachment"
+	}
+	encodedFileName := url.QueryEscape(SanitizeFileName(filename))
+	w.Header().Set("Content-Disposition",
+		fmt.Sprintf("%s; filename=\"%s\"; filename*=UTF-8''%s", kind, encodedFileName, encodedFileName))
+}
+
+const maxSanitizedFileNameBytes = 200
+
+// SanitizeFileName 清洗文件/目录名：去掉路径，特殊字符替换为 _，保留中英文与 - _ . ( ) [ ]，
+// 连续 _ 折叠，首尾 _ . 空白去掉，扩展名仅保留字母数字（1~10 位），总长 ≤200 字节，空名回退 file。
+func SanitizeFileName(name string) string {
+	base := strings.ReplaceAll(name, "\\", "/")
+	if i := strings.LastIndex(base, "/"); i >= 0 {
+		base = base[i+1:]
+	}
+	base = strings.TrimSpace(base)
+
+	var ext string
+	if i := strings.LastIndex(base, "."); i > 0 {
+		if candidate := base[i:]; validFileNameExt(candidate) {
+			ext = candidate
+			base = base[:i]
+		}
+	}
+
+	var b strings.Builder
+	lastUnderscore := false
+	for _, r := range base {
+		if isFileNameRune(r) {
+			b.WriteRune(r)
+			lastUnderscore = r == '_'
+			continue
+		}
+		if lastUnderscore {
+			continue
+		}
+		b.WriteByte('_')
+		lastUnderscore = true
+	}
+	base = strings.Trim(b.String(), "_.")
+	if base == "" {
+		base = "file"
+	}
+	if limit := maxSanitizedFileNameBytes - len(ext); len(base) > limit {
+		base = truncateFileNameBase(base, limit)
+		if base == "" {
+			base = "file"
+		}
+	}
+	return base + ext
+}
+
+// 允许出现在清洗后文件名中的字符：中英文、数字与文件名常用安全符号。
+func isFileNameRune(r rune) bool {
+	if unicode.IsLetter(r) || unicode.IsDigit(r) {
+		return true
+	}
+	switch r {
+	case '-', '_', '.', '(', ')', '[', ']':
+		return true
+	default:
+		return false
+	}
+}
+
+// 扩展名仅接受 .字母数字（1~10 位）。
+func validFileNameExt(ext string) bool {
+	if len(ext) < 2 || len(ext) > 11 || ext[0] != '.' {
+		return false
+	}
+	for _, r := range ext[1:] {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// 按字节上限截断基名（不切坏 UTF-8），并去掉截断后残留的首尾 _ .。
+func truncateFileNameBase(base string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	for len(base) > limit {
+		_, size := utf8.DecodeLastRuneInString(base)
+		base = base[:len(base)-size]
+	}
+	return strings.Trim(base, "_.")
 }
 
 var (
